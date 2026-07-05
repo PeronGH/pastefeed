@@ -26,6 +26,7 @@ revocation, and a lost URL is a lost room. A compromised local device is out of 
 
 Open the app; a room with a fresh secret is created and written into the URL fragment. **Paste**
 puts your clipboard into a slot, **Copy** reads it back. Open the same URL on another device to sync.
+Changing the fragment (or going back/forward across fragments) switches rooms without a reload.
 
 ## Develop
 

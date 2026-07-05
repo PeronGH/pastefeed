@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
 	import { deriveKeys } from '$lib/crypto';
 	import { RoomState } from '$lib/room.svelte';
 	import Slot from '$lib/components/Slot.svelte';
@@ -11,25 +11,49 @@
 	let initError = $state<string | null>(null);
 	let linkCopied = $state(false);
 
-	onMount(async () => {
+	let currentSecret = '';
+	let generation = 0;
+
+	/**
+	 * (Re-)enter the room named by the URL fragment, minting a fresh secret when there is none.
+	 * Runs on mount and on every hashchange (address-bar edits, back/forward across rooms), so
+	 * the visible room always matches the URL.
+	 */
+	async function enterRoom() {
+		let secret = location.hash.slice(1);
+		if (secret && secret === currentSecret) return;
+		const gen = ++generation;
+		room?.stop();
+		room = null;
 		try {
-			let secret = location.hash.slice(1);
 			if (!secret) {
 				// THE single most security-critical line: S must come from a CSPRNG.
 				// crypto.randomUUID() is 122 bits of CSPRNG entropy; every guarantee rests on this.
 				secret = crypto.randomUUID();
-				history.replaceState(null, '', `#${secret}`);
+				// Raw history API on purpose: SvelteKit's replaceState throws before the router has
+				// initialized and does not track fragment-only URL changes anyway. Passing
+				// history.state through (instead of null) preserves the router's own bookkeeping.
+				history.replaceState(history.state, '', `#${secret}`);
 			}
+			currentSecret = secret;
 			const keys = await deriveKeys(secret);
-			const state = new RoomState(keys);
-			state.start();
-			room = state;
+			if (gen !== generation) return; // superseded by another hash change mid-derivation
+			const next = new RoomState(keys);
+			next.start();
+			room = next;
 		} catch {
 			initError = 'Could not initialize this room. A secure context (HTTPS) is required.';
 		}
-	});
+	}
 
-	onDestroy(() => room?.stop());
+	onMount(() => {
+		void enterRoom();
+		window.addEventListener('hashchange', enterRoom);
+		return () => {
+			window.removeEventListener('hashchange', enterRoom);
+			room?.stop();
+		};
+	});
 
 	async function copyLink() {
 		await navigator.clipboard.writeText(location.href);

@@ -64,36 +64,45 @@ const BACKOFF_AFTER_MS = 60_000;
 
 const decoder = new TextDecoder();
 
+/** Slot state before the first listing arrives: contents unknown, shown as loading. */
+function pendingSlot(): SlotView {
+	return { status: 'loading', etag: EMPTY };
+}
+
 function emptySlot(): SlotView {
 	return { status: 'empty', etag: EMPTY };
 }
 
 export class RoomState {
-	readonly slots: SlotView[] = $state(Array.from({ length: SLOT_COUNT }, emptySlot));
+	readonly slots: SlotView[] = $state(Array.from({ length: SLOT_COUNT }, pendingSlot));
 	/** Non-null when the last poll failed to reach the server. */
 	syncError = $state<string | null>(null);
 
 	#keys: RoomKeys;
-	#timer: ReturnType<typeof setTimeout> | null = null;
+	#started = false;
+	#stopped = false;
 	#lastChangeAt = 0;
-	#stopped = true;
+	/** Resolver that cuts the polling loop's current sleep short; null while not sleeping. */
+	#wake: (() => void) | null = null;
+	/** The in-flight sync pass; concurrent poll requests join it instead of racing it. */
+	#syncing: Promise<void> | null = null;
 
 	constructor(keys: RoomKeys) {
 		this.#keys = keys;
 	}
 
+	/** Begin polling. One-shot: a stopped room cannot be restarted — create a new RoomState. */
 	start() {
-		if (!browser || !this.#stopped) return;
-		this.#stopped = false;
+		if (!browser || this.#started) return;
+		this.#started = true;
 		this.#lastChangeAt = Date.now();
 		document.addEventListener('visibilitychange', this.#onVisibility);
-		void this.#tick();
+		void this.#loop();
 	}
 
 	stop() {
 		this.#stopped = true;
-		if (this.#timer) clearTimeout(this.#timer);
-		this.#timer = null;
+		this.#wake?.();
 		if (browser) document.removeEventListener('visibilitychange', this.#onVisibility);
 		for (const slot of this.slots) if (slot.imageUrl) URL.revokeObjectURL(slot.imageUrl);
 	}
@@ -101,26 +110,42 @@ export class RoomState {
 	#onVisibility = () => {
 		if (!document.hidden) {
 			this.#lastChangeAt = Date.now();
-			this.#reschedule(0);
+			this.#wake?.();
 		}
 	};
 
-	#tick = async () => {
-		if (this.#stopped) return;
-		if (!document.hidden) await this.poll();
-		this.#schedule();
-	};
-
-	#schedule() {
-		if (this.#stopped) return;
-		const idle = document.hidden || Date.now() - this.#lastChangeAt > BACKOFF_AFTER_MS;
-		this.#timer = setTimeout(this.#tick, idle ? IDLE_MS : ACTIVE_MS);
+	/**
+	 * The single polling loop — all timing lives here. Anything that wants an earlier pass
+	 * (tab becoming visible, a CAS conflict, stop) cuts the current sleep short via #wake,
+	 * so no competing timer chains can ever exist.
+	 */
+	async #loop() {
+		while (!this.#stopped) {
+			if (!document.hidden) await this.#poll();
+			if (this.#stopped) return;
+			const idle = document.hidden || Date.now() - this.#lastChangeAt > BACKOFF_AFTER_MS;
+			await this.#sleep(idle ? IDLE_MS : ACTIVE_MS);
+		}
 	}
 
-	#reschedule(delay: number) {
-		if (this.#stopped) return;
-		if (this.#timer) clearTimeout(this.#timer);
-		this.#timer = setTimeout(this.#tick, delay);
+	#sleep(ms: number): Promise<void> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				this.#wake = null;
+				resolve();
+			}, ms);
+			this.#wake = () => {
+				this.#wake = null;
+				clearTimeout(timer);
+				resolve();
+			};
+		});
+	}
+
+	/** One sync pass; concurrent callers (the loop, a 412 resync) share the in-flight pass. */
+	#poll(): Promise<void> {
+		this.#syncing ??= this.#pollOnce().finally(() => (this.#syncing = null));
+		return this.#syncing;
 	}
 
 	/**
@@ -140,8 +165,8 @@ export class RoomState {
 		return fetch(path, { method, headers, body });
 	}
 
-	/** One sync pass: list the room, then GET + decrypt only the slots whose etag changed. */
-	async poll() {
+	/** List the room, then GET + decrypt (in parallel) only the slots whose etag changed. */
+	async #pollOnce() {
 		let listing: SlotListEntry[];
 		try {
 			const res = await this.#signedFetch('GET', `/api/room/${this.#keys.k1}`, '');
@@ -152,8 +177,10 @@ export class RoomState {
 			this.syncError = 'cannot reach the server';
 			return;
 		}
+		if (this.#stopped) return;
 
 		let changed = false;
+		const fetches: Promise<void>[] = [];
 		for (let n = 0; n < SLOT_COUNT; n++) {
 			const entry = listing.find((e) => e.slot === n);
 			const view = this.slots[n];
@@ -161,31 +188,54 @@ export class RoomState {
 				if (view.etag !== EMPTY) {
 					this.#setEmpty(n);
 					changed = true;
+				} else if (view.status === 'loading') {
+					// First listing: the slot is now confirmed absent rather than merely unknown.
+					this.slots[n] = emptySlot();
 				}
-				continue;
-			}
-			if (entry.etag !== view.etag) {
+			} else if (entry.etag !== view.etag) {
 				changed = true;
-				await this.#fetchSlot(n, entry);
+				fetches.push(this.#fetchSlot(n, entry));
 			}
 		}
+		await Promise.all(fetches);
 		if (changed) this.#lastChangeAt = Date.now();
 	}
 
+	/**
+	 * GET + decrypt one changed slot. An optimistic write can land while the GET is in flight
+	 * and replace the view; `stale` detects that (the etag moved from what we started with) and
+	 * drops the late result — the next poll reconciles against whatever won.
+	 */
 	async #fetchSlot(n: number, entry: SlotListEntry) {
+		const prevEtag = this.slots[n].etag;
+		const prevStatus = this.slots[n].status;
+		const stale = () => this.#stopped || this.slots[n].etag !== prevEtag;
 		this.slots[n].status = 'loading';
+
+		let body: Uint8Array<ArrayBuffer>;
 		try {
 			const res = await this.#signedFetch('GET', `/api/room/${this.#keys.k1}/${n}`, '');
-			if (res.status === 404) return this.#setEmpty(n);
+			if (res.status === 404) {
+				if (!stale()) this.#setEmpty(n);
+				return;
+			}
 			if (!res.ok) throw new Error(`get failed: ${res.status}`);
-			const body = new Uint8Array(await res.arrayBuffer());
+			body = new Uint8Array(await res.arrayBuffer());
+		} catch {
+			// Transient transport failure: restore the previous view so the next poll retries.
+			if (!stale()) this.slots[n].status = prevStatus;
+			return;
+		}
+
+		try {
 			const envelope = decodeSlot(await open(this.#keys.k2, body, slotAad(n)));
+			if (stale()) return;
 			// A tombstone is a cleared slot: present (so it carries a real etag) but shown as empty.
 			if (envelope.mime === TOMBSTONE_MIME) this.#setCleared(n, entry.etag);
 			else this.#applyPlain(n, entry.etag, envelope, entry.size, entry.uploaded);
 		} catch {
-			// A blob that won't decrypt is a visible bad slot, never silently accepted.
-			this.#setError(n, entry.etag);
+			// The blob itself won't decrypt: a visible bad slot, sticky until its etag changes.
+			if (!stale()) this.#setError(n, entry.etag);
 		}
 	}
 
@@ -199,8 +249,9 @@ export class RoomState {
 		const res = await this.#signedFetch('PUT', `/api/room/${this.#keys.k1}/${n}`, expected, body);
 
 		if (res.status === 412) {
-			this.#reschedule(0);
-			await this.poll();
+			this.#lastChangeAt = Date.now();
+			this.#wake?.();
+			await this.#poll();
 			throw new SlotConflictError();
 		}
 		if (!res.ok) throw new Error(`write failed: ${res.status}`);
